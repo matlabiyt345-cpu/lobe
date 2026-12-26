@@ -1,0 +1,743 @@
+'use client';
+
+import { agentDisplayName, type SidebarAgentItem } from '@lobechat/types';
+import {
+  Avatar,
+  Button,
+  Center,
+  createStaticStyles,
+  cssVar,
+  cx,
+  DropdownMenu,
+  Empty,
+  Flexbox,
+  Icon,
+  SearchBar,
+  Text,
+  toast,
+  Tooltip,
+} from '@lobehub/ui';
+import dayjs from 'dayjs';
+import isEqual from 'fast-deep-equal';
+import { ChevronDownIcon, ChevronRightIcon, PlusIcon } from 'lucide-react';
+import { memo, useCallback, useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { useSearchParams } from 'react-router';
+
+import { useActiveWorkspaceId } from '@/business/client/hooks/useActiveWorkspaceId';
+import { useFetchWorkspaceMembers } from '@/business/client/hooks/useFetchWorkspaceMembers';
+import { useWorkspaceMembers } from '@/business/client/hooks/useWorkspaceMembers';
+import PrivateLockIcon from '@/components/PrivateLockIcon';
+import {
+  AgentViewAllRowsSkeleton,
+  AgentViewAllSidebarSectionSkeleton,
+} from '@/components/Skeleton/AgentViewAll';
+import VisibilityFilter, { type VisibilityFilterValue } from '@/components/VisibilityFilter';
+import { ICON_SIZE } from '@/const/iconSize';
+import { useKeepSidebarGroupsListed } from '@/features/HomeSidebar/Body/Agent/List/useAgentList';
+import { useWorkspaceSidebarItemIds } from '@/features/HomeSidebar/Body/Agent/List/useWorkspaceAgentSections';
+import { AgentModalProvider } from '@/features/HomeSidebar/Body/Agent/ModalProvider';
+import { useSidebarItemVisibility } from '@/features/HomeSidebar/Body/Agent/useSidebarItemVisibility';
+import { useCreateMenuItems } from '@/features/HomeSidebar/hooks';
+import NavHeader from '@/features/NavHeader';
+import WideScreenContainer from '@/features/WideScreenContainer';
+import { useFetchAgentLabels } from '@/hooks/useFetchAgentLabels';
+import { useFetchAgentList } from '@/hooks/useFetchAgentList';
+import { usePermission } from '@/hooks/usePermission';
+import { useGlobalStore } from '@/store/global';
+import { systemStatusSelectors } from '@/store/global/selectors';
+import { useHomeStore } from '@/store/home';
+import { homeAgentListSelectors } from '@/store/home/selectors';
+import { useUserStore } from '@/store/user';
+import { useInterfaceDensity } from '@/styles/density';
+import { densityVars } from '@/styles/densityVars';
+import { isMobileSurface } from '@/utils/mobileSurface';
+
+import AgentCard, { AgentCardGrid } from './AgentCard';
+import AgentRow from './AgentRow';
+import { buildAuthorMap } from './buildAuthorMap';
+import { dedupeById, flattenAgentBuckets } from './flattenBuckets';
+import { groupItemsByAuthor } from './groupByAuthor';
+import { groupItemsByFolder } from './groupByFolder';
+import ListConfig from './ListConfig';
+import { type AgentListViewOptions, normalizeAgentListViewOptions } from './listViewOptions';
+import RecommendedAgentsSection from './RecommendedAgentsSection';
+import SidebarAgentsSection from './SidebarAgentsSection';
+
+type ViewMode = 'card' | 'list';
+
+interface GroupHeaderProps {
+  /** Author avatar for author-grouping headers (Linear-style). */
+  avatar?: string | null;
+  collapsed: boolean;
+  color?: string | null;
+  count: number;
+  /** Greyed out: the group of members who left, and each member inside it. */
+  dimmed?: boolean;
+  /** Position in the group list — drives the alternating bar tint. */
+  index: number;
+  /** Lock on the caller's own folders, which list next to the shared ones. */
+  isPrivate?: boolean;
+  label: string;
+  onToggle: () => void;
+}
+
+interface AgentListGroup {
+  avatar?: string | null;
+  /** Sections shown inside this group in place of its own rows. */
+  children?: AgentListGroup[];
+  color?: string | null;
+  dimmed?: boolean;
+  isPrivate?: boolean;
+  items: SidebarAgentItem[];
+  key: string;
+  label: string;
+}
+
+const LEFT_MEMBERS_GROUP_KEY = 'author:left-members';
+
+// Linear-style group header: a full-width subtle bar with chevron +
+// identity (color dot / avatar) + name + count.
+const groupHeaderStyles = createStaticStyles(({ css, cssVar }) => ({
+  bar: css`
+    cursor: pointer;
+    user-select: none;
+
+    width: 100%;
+    padding-block: 8px;
+    padding-inline: ${densityVars.contentGap};
+    border-radius: ${cssVar.borderRadiusLG};
+
+    font-size: 13px;
+
+    transition: background 0.15s;
+  `,
+  // Alternating tints (mirrors Linear's group striping).
+  barEven: css`
+    background: ${cssVar.colorFillQuaternary};
+
+    &:hover {
+      background: ${cssVar.colorFillTertiary};
+    }
+  `,
+  barOdd: css`
+    background: ${cssVar.colorFillTertiary};
+
+    &:hover {
+      background: ${cssVar.colorFillSecondary};
+    }
+  `,
+  dimmedAvatar: css`
+    opacity: 0.6;
+    filter: grayscale(1);
+  `,
+  nested: css`
+    padding-inline-start: ${densityVars.contentGap};
+  `,
+}));
+
+const GroupHeader = memo<GroupHeaderProps>(
+  ({ avatar, collapsed, color, count, dimmed, index, isPrivate, label, onToggle }) => {
+    const compact = useInterfaceDensity() === 'compact';
+
+    return (
+      <Flexbox
+        horizontal
+        align={'center'}
+        gap={8}
+        paddingBlock={compact ? 6 : undefined}
+        className={cx(
+          groupHeaderStyles.bar,
+          index % 2 === 0 ? groupHeaderStyles.barEven : groupHeaderStyles.barOdd,
+        )}
+        onClick={onToggle}
+      >
+        <Icon
+          color={dimmed ? cssVar.colorTextTertiary : cssVar.colorTextSecondary}
+          icon={collapsed ? ChevronRightIcon : ChevronDownIcon}
+        />
+        {avatar ? (
+          <Avatar
+            avatar={avatar}
+            className={dimmed ? groupHeaderStyles.dimmedAvatar : undefined}
+            size={20}
+          />
+        ) : color ? (
+          <span
+            style={{
+              background: color,
+              borderRadius: '50%',
+              display: 'inline-block',
+              height: 9,
+              width: 9,
+            }}
+          />
+        ) : null}
+        <Text fontSize={13} type={dimmed ? 'secondary' : undefined} weight={500}>
+          {label}
+        </Text>
+        {isPrivate && <PrivateLockIcon />}
+        <Text fontSize={12} type={'secondary'}>
+          {count}
+        </Text>
+      </Flexbox>
+    );
+  },
+);
+
+GroupHeader.displayName = 'AgentViewAllGroupHeader';
+
+const AgentViewAllPage = memo(() => {
+  const { t } = useTranslation('common');
+  const activeWorkspaceId = useActiveWorkspaceId();
+  // `?tab=private` / `?tab=workspace` opens the page already filtered; without
+  // it everything lists together. The URL is the single source of truth — the
+  // page stays mounted across same-route navigations, so local state would go
+  // stale.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tab = searchParams.get('tab');
+  const visibility: VisibilityFilterValue = tab === 'private' || tab === 'workspace' ? tab : 'all';
+  const handleVisibilityChange = useCallback(
+    (value: VisibilityFilterValue) => {
+      setSearchParams(value === 'all' ? {} : { tab: value }, { replace: true });
+    },
+    [setSearchParams],
+  );
+  const [keyword, setKeyword] = useState('');
+  // While searching, sections open and empty folders drop out so matches show.
+  const searching = keyword.trim().length > 0;
+
+  // Card vs list rendering — persisted in systemStatus so the page reopens
+  // in the last chosen mode (same mechanism as imageTopicViewMode & friends).
+  const viewMode = useGlobalStore(systemStatusSelectors.agentListViewMode);
+  const updateSystemStatus = useGlobalStore((s) => s.updateSystemStatus);
+  const handleViewModeChange = useCallback(
+    (mode: ViewMode) => updateSystemStatus({ agentListViewMode: mode }),
+    [updateSystemStatus],
+  );
+
+  // Grouping / ordering / hidden-agent visibility — persisted alongside the
+  // view mode so the page keeps its display config (same as taskListViewOptions).
+  const rawViewOptions = useGlobalStore(systemStatusSelectors.agentListViewOptions);
+  const viewOptions = useMemo(
+    () => normalizeAgentListViewOptions(rawViewOptions, activeWorkspaceId ? 'folder' : 'none'),
+    [activeWorkspaceId, rawViewOptions],
+  );
+  const setViewOptions = useCallback(
+    (updater: (prev: AgentListViewOptions) => AgentListViewOptions) => {
+      const next = normalizeAgentListViewOptions(updater(viewOptions));
+      // The setting is shared by workspace and personal mode, so keep the
+      // grouping unset until the member actually picks one; otherwise the
+      // workspace's folder default would leak into personal mode.
+      const keepDefaultGroupBy =
+        rawViewOptions?.groupBy === undefined && next.groupBy === viewOptions.groupBy;
+      updateSystemStatus(
+        {
+          agentListViewOptions: keepDefaultGroupBy ? { ...next, groupBy: undefined } : next,
+        },
+        'updateAgentListViewOptions',
+      );
+    },
+    [rawViewOptions?.groupBy, updateSystemStatus, viewOptions],
+  );
+
+  // The sidebar usually owns these fetches, but this page must survive a
+  // direct deep link — SWR dedupes when both are mounted.
+  useFetchAgentList();
+  useFetchAgentLabels();
+  const useFetchWorkspaceUserPreference = useUserStore((s) => s.useFetchWorkspaceUserPreference);
+  useFetchWorkspaceUserPreference();
+
+  const isInit = useHomeStore(homeAgentListSelectors.isAgentListInit);
+  const pinnedAgents = useHomeStore(homeAgentListSelectors.pinnedAgents, isEqual);
+  const recommendedIds = useHomeStore(homeAgentListSelectors.recommendedAgentIds, isEqual);
+  const agentGroups = useHomeStore(homeAgentListSelectors.agentGroups, isEqual);
+  const ungroupedAgents = useHomeStore(homeAgentListSelectors.ungroupedAgents, isEqual);
+  const privatePinnedAgents = useHomeStore(homeAgentListSelectors.privatePinnedAgents, isEqual);
+  const privateAgentGroups = useHomeStore(homeAgentListSelectors.privateAgentGroups, isEqual);
+  const privateUngroupedAgents = useHomeStore(
+    homeAgentListSelectors.privateUngroupedAgents,
+    isEqual,
+  );
+
+  const { isSidebarItemVisible, setSidebarItemVisible } = useSidebarItemVisibility();
+  const keepGroups = useKeepSidebarGroupsListed();
+  // In a workspace the sidebar lists only what the member pinned, created,
+  // used recently or added; ask the sidebar's own layout instead of the
+  // plain hide list.
+  const workspaceSidebarIds = useWorkspaceSidebarItemIds();
+  const isListed = useCallback(
+    (item: SidebarAgentItem) =>
+      workspaceSidebarIds ? workspaceSidebarIds.listed.has(item.id) : isSidebarItemVisible(item),
+    [isSidebarItemVisible, workspaceSidebarIds],
+  );
+
+  const workspaceItems = useMemo(
+    () => flattenAgentBuckets(pinnedAgents, agentGroups, ungroupedAgents),
+    [pinnedAgents, agentGroups, ungroupedAgents],
+  );
+  const privateItems = useMemo(
+    () => flattenAgentBuckets(privatePinnedAgents, privateAgentGroups, privateUngroupedAgents),
+    [privatePinnedAgents, privateAgentGroups, privateUngroupedAgents],
+  );
+
+  const items = useMemo(() => {
+    if (!activeWorkspaceId || visibility === 'workspace') return workspaceItems;
+    if (visibility === 'private') return privateItems;
+    return dedupeById([...workspaceItems, ...privateItems]);
+  }, [activeWorkspaceId, privateItems, visibility, workspaceItems]);
+
+  // The workspace's recommended Agents, in the owners'/admins' order; ids of
+  // rows that no longer exist (or turned private) are skipped.
+  const recommendedItems = useMemo(() => {
+    if (!activeWorkspaceId) return [];
+    const byId = new Map(workspaceItems.map((item) => [item.id, item]));
+    return recommendedIds.flatMap((id) => byId.get(id) ?? []);
+  }, [activeWorkspaceId, recommendedIds, workspaceItems]);
+  const { allowed: canEditRecommended } = usePermission('manage_settings');
+
+  // "In sidebar" overview data: everything visible in the sidebar across BOTH
+  // the workspace and private buckets — the block answers "what's in my
+  // sidebar right now", so it ignores the visibility filter and the
+  // search keyword (it hides entirely while searching to keep results scannable).
+  const sidebarItems = useMemo(() => {
+    // Rebuilt from folder-filtered buckets rather than reusing the page's
+    // flattened lists: hiding a Category removes its whole section from the
+    // sidebar, so its agents are not "in sidebar" either. The page's own list
+    // deliberately keeps showing them — hiding is a sidebar-only preference.
+    const inSidebar = workspaceSidebarIds
+      ? [...workspaceItems, ...privateItems]
+      : [
+          ...flattenAgentBuckets(pinnedAgents, keepGroups(agentGroups), ungroupedAgents),
+          ...flattenAgentBuckets(
+            privatePinnedAgents,
+            keepGroups(privateAgentGroups),
+            privateUngroupedAgents,
+          ),
+        ];
+    const seen = new Set<string>();
+    return inSidebar.filter((item) => {
+      if (seen.has(item.id) || !isListed(item)) return false;
+      seen.add(item.id);
+      return true;
+    });
+  }, [
+    agentGroups,
+    isListed,
+    keepGroups,
+    pinnedAgents,
+    privateAgentGroups,
+    privateItems,
+    privatePinnedAgents,
+    privateUngroupedAgents,
+    ungroupedAgents,
+    workspaceItems,
+    workspaceSidebarIds,
+  ]);
+
+  // Author info (column, grouping, sorting) only means something while shared
+  // items are listed — every private item is the viewer's own.
+  const showAuthor = !!activeWorkspaceId && visibility !== 'private';
+
+  // Creator column: resolve each item's userId against the member roster.
+  const members = useWorkspaceMembers();
+  // Members who left the workspace are only in the include-deleted list; fetch
+  // it just for the author column / grouping so their Agents keep a real author.
+  const { data: allMembers } = useFetchWorkspaceMembers({
+    enabled: showAuthor,
+    includeDeleted: true,
+  });
+  const authorByUserId = useMemo(
+    () =>
+      buildAuthorMap(members, allMembers ?? [], (name) => t('agentViewAll.author.left', { name })),
+    [members, allMembers, t],
+  );
+
+  // A persisted author sort/grouping can outlive the tab that offers it
+  // (picked on the workspace tab, then the user opens Private where the
+  // author controls are hidden) — coerce back to visible defaults instead of
+  // sorting by an invisible key with a select value that has no option.
+  const { orderDirection, showSidebarHidden } = viewOptions;
+
+  // Label grouping works on every tab (labels exist in personal mode too);
+  // author grouping only makes sense where the author column shows.
+  const groupBy =
+    showAuthor || viewOptions.groupBy === 'label'
+      ? viewOptions.groupBy
+      : viewOptions.groupBy === 'author'
+        ? 'none'
+        : viewOptions.groupBy;
+  const orderBy =
+    !showAuthor && viewOptions.orderBy === 'author' ? 'updatedAt' : viewOptions.orderBy;
+  const effectiveViewOptions = useMemo(
+    () => ({ ...viewOptions, groupBy, orderBy }),
+    [viewOptions, groupBy, orderBy],
+  );
+
+  const filteredItems = useMemo(() => {
+    // Case and spacing are ignored, so "lobeai" still finds "Lobe AI".
+    const fold = (value?: string | null) => value?.toLowerCase().replaceAll(/\s+/g, '') ?? '';
+    const query = fold(keyword);
+    let matched = query
+      ? items.filter(
+          (item) =>
+            fold(item.name).includes(query) ||
+            fold(item.title).includes(query) ||
+            fold(item.description).includes(query),
+        )
+      : items;
+
+    if (!showSidebarHidden) {
+      matched = matched.filter(isListed);
+    }
+
+    const authorName = (item: SidebarAgentItem) =>
+      (item.userId && authorByUserId.get(item.userId)?.name) || '';
+
+    const direction = orderDirection === 'asc' ? 1 : -1;
+    return [...matched].sort((a, b) => {
+      // Sort on the label the rows actually render, not the raw title — otherwise
+      // a list of personal names comes back ordered by their hidden roles.
+      if (orderBy === 'title')
+        return direction * agentDisplayName(a, '').localeCompare(agentDisplayName(b, ''));
+      if (orderBy === 'author') return direction * authorName(a).localeCompare(authorName(b));
+      return direction * (dayjs(a.updatedAt).valueOf() - dayjs(b.updatedAt).valueOf());
+    });
+  }, [items, keyword, orderBy, orderDirection, showSidebarHidden, isListed, authorByUserId]);
+
+  // Author sections (workspace tab only — every private item is the viewer's
+  // own, so author buckets would be a single redundant group): items are
+  // already sorted, so buckets keep the in-group order; groups themselves
+  // read alphabetically, with members who left folded into one trailing group.
+  const groupedItems = useMemo<AgentListGroup[] | null>(() => {
+    if (groupBy === 'author') {
+      if (!activeWorkspaceId || visibility === 'private') return null;
+      const { current, left } = groupItemsByAuthor(
+        filteredItems,
+        authorByUserId,
+        t('agentViewAll.groupBy.unknownAuthor'),
+      );
+      if (left.length === 0) return current;
+      return [
+        ...current,
+        {
+          children: left.map((section) => ({ ...section, dimmed: true })),
+          dimmed: true,
+          items: left.flatMap((section) => section.items),
+          key: LEFT_MEMBERS_GROUP_KEY,
+          label: t('agentViewAll.groupBy.leftMembers'),
+        },
+      ];
+    }
+
+    if (groupBy === 'folder') {
+      const allFolders = [...agentGroups, ...privateAgentGroups];
+      const folders = {
+        all: allFolders,
+        private: privateAgentGroups,
+        workspace: agentGroups,
+      }[visibility];
+      const sections = groupItemsByFolder(
+        filteredItems,
+        activeWorkspaceId ? folders : allFolders,
+        t('agentViewAll.groupBy.noFolder'),
+      ).filter((section) => !searching || section.items.length > 0);
+      // Without any folder the grouping would be a single bucket: stay flat.
+      if (sections.every((section) => !section.folder)) return null;
+
+      return sections.map((section) => ({
+        isPrivate: showAuthor && section.folder?.visibility === 'private',
+        items: section.items,
+        key: section.key,
+        label: section.label,
+      }));
+    }
+
+    if (groupBy === 'label') {
+      // Label sections: an agent carrying several labels appears once per
+      // label (mirrors Linear); unlabeled items collect in a trailing bucket.
+      const buckets = new Map<
+        string,
+        { color?: string | null; items: SidebarAgentItem[]; label: string }
+      >();
+      const unlabeled: SidebarAgentItem[] = [];
+      for (const item of filteredItems) {
+        const itemLabels = item.labels ?? [];
+        if (itemLabels.length === 0) {
+          unlabeled.push(item);
+          continue;
+        }
+        for (const label of itemLabels) {
+          const bucket = buckets.get(label.id);
+          if (bucket) bucket.items.push(item);
+          else buckets.set(label.id, { color: label.color, items: [item], label: label.name });
+        }
+      }
+      const groups = [...buckets.entries()]
+        .map(([labelId, bucket]): AgentListGroup => ({
+          color: bucket.color,
+          items: bucket.items,
+          key: `label:${labelId}`,
+          label: bucket.label,
+        }))
+        .sort((a, b) => a.label.localeCompare(b.label));
+      if (unlabeled.length > 0)
+        groups.push({
+          items: unlabeled,
+          key: 'label:none',
+          label: t('agentViewAll.groupBy.noLabel'),
+        });
+      return groups;
+    }
+
+    return null;
+  }, [
+    activeWorkspaceId,
+    agentGroups,
+    groupBy,
+    privateAgentGroups,
+    searching,
+    showAuthor,
+    visibility,
+    filteredItems,
+    authorByUserId,
+    t,
+  ]);
+
+  // Group collapse state — groups default to COLLAPSED (mirrors Linear), so
+  // the EXPANDED keys are what persists (systemStatus): a reload keeps opened
+  // groups open, and newly appearing groups start collapsed.
+  const expandedGroupKeys = useGlobalStore(
+    systemStatusSelectors.agentListExpandedGroupKeys,
+    isEqual,
+  );
+  const expandedGroupSet = useMemo(() => new Set(expandedGroupKeys), [expandedGroupKeys]);
+  const toggleGroupCollapsed = useCallback(
+    (key: string) => {
+      const next = expandedGroupSet.has(key)
+        ? expandedGroupKeys.filter((item) => item !== key)
+        : [...expandedGroupKeys, key];
+      updateSystemStatus({ agentListExpandedGroupKeys: next }, 'toggleAgentListGroupExpanded');
+    },
+    [expandedGroupKeys, expandedGroupSet, updateSystemStatus],
+  );
+
+  const handleToggleSidebar = useCallback(
+    async (item: SidebarAgentItem) => {
+      try {
+        await setSidebarItemVisible(item.id, !isListed(item));
+      } catch (error) {
+        // Personal mode writes the preference optimistically and never rolls
+        // back, workspace mode rolls back silently — either way the row's
+        // state stops matching what was saved, so say so.
+        console.error('Failed to toggle Agent sidebar visibility:', error);
+        toast.error(t('operationFailed'));
+      }
+    },
+    [isListed, setSidebarItemVisible, t],
+  );
+
+  const renderCard = useCallback(
+    (item: SidebarAgentItem) => (
+      <AgentCard
+        item={item}
+        key={item.id}
+        lock={showAuthor && item.visibility === 'private'}
+        owner={showAuthor && item.userId ? authorByUserId.get(item.userId) : undefined}
+        sidebarHidden={!isListed(item)}
+        onToggleSidebar={handleToggleSidebar}
+      />
+    ),
+    [showAuthor, authorByUserId, handleToggleSidebar, isListed],
+  );
+
+  const renderRow = useCallback(
+    (item: SidebarAgentItem) => (
+      <AgentRow
+        author={item.userId ? authorByUserId.get(item.userId) : undefined}
+        item={item}
+        key={item.id}
+        showAuthor={showAuthor}
+        sidebarHidden={!isListed(item)}
+        onToggleSidebar={handleToggleSidebar}
+      />
+    ),
+    [showAuthor, authorByUserId, handleToggleSidebar, isListed],
+  );
+
+  // Both view modes share the headers and the outer rhythm (gap 8), so toggling
+  // the mode doesn't shift the bars; only the body of an open group differs.
+  const renderGroup = (group: AgentListGroup, index: number) => {
+    const collapsed = !searching && !expandedGroupSet.has(group.key);
+    const isCard = viewMode === 'card';
+
+    return (
+      <Flexbox gap={group.children ? 8 : isCard ? 12 : 2} key={group.key}>
+        <GroupHeader
+          avatar={group.avatar}
+          collapsed={collapsed}
+          color={group.color}
+          count={group.items.length}
+          dimmed={group.dimmed}
+          index={index}
+          isPrivate={group.isPrivate}
+          label={group.label}
+          onToggle={() => toggleGroupCollapsed(group.key)}
+        />
+        {!collapsed &&
+          (group.children ? (
+            <Flexbox className={groupHeaderStyles.nested} gap={8}>
+              {group.children.map(renderGroup)}
+            </Flexbox>
+          ) : isCard ? (
+            <AgentCardGrid>{group.items.map(renderCard)}</AgentCardGrid>
+          ) : (
+            group.items.map(renderRow)
+          ))}
+      </Flexbox>
+    );
+  };
+
+  const { allowed: canCreate, reason: createBlockedReason } = usePermission('create_content');
+  const { createAgentMenuItem, createGroupChatMenuItem, createMarketAgentMenuItem } =
+    useCreateMenuItems();
+
+  // Creation follows the filter, so the new row appears in the list the user is
+  // currently looking at. Unfiltered it starts private, the safe default the
+  // sidebar uses too. The create dialogs still show the choice and let the
+  // user change it.
+  const createOptions = useMemo(
+    () =>
+      activeWorkspaceId
+        ? { visibility: visibility === 'workspace' ? ('public' as const) : ('private' as const) }
+        : undefined,
+    [activeWorkspaceId, visibility],
+  );
+
+  // Omit "add from Agent list": it navigates to this page.
+  const createMenuItems = useMemo(() => {
+    return [
+      createAgentMenuItem(createOptions),
+      createGroupChatMenuItem(createOptions),
+      { type: 'divider' as const },
+      createMarketAgentMenuItem(),
+    ];
+  }, [createAgentMenuItem, createGroupChatMenuItem, createMarketAgentMenuItem, createOptions]);
+
+  // A phone header has no room beside the title, so the controls keep a row of
+  // their own above the list there.
+  const mobile = isMobileSurface();
+  const controlSize = mobile ? undefined : 'small';
+  const createButton = (
+    <Button disabled={!canCreate} icon={PlusIcon} size={controlSize}>
+      <Icon icon={ChevronDownIcon} size={ICON_SIZE.sm} />
+    </Button>
+  );
+  const toolbar = (
+    <>
+      <SearchBar
+        allowClear
+        aria-label={t('navPanel.searchAgent')}
+        placeholder={t('navPanel.searchAgent')}
+        size={controlSize}
+        style={mobile ? { flex: 1, minWidth: 0 } : { minWidth: 0, width: 200 }}
+        value={keyword}
+        variant={'filled'}
+        onChange={(e) => setKeyword(e.target.value)}
+      />
+      {/* Private and shared rows only exist side by side inside a workspace. */}
+      {activeWorkspaceId && (
+        <VisibilityFilter size={controlSize} value={visibility} onChange={handleVisibilityChange} />
+      )}
+      {canCreate ? (
+        <DropdownMenu items={createMenuItems}>{createButton}</DropdownMenu>
+      ) : (
+        <Tooltip title={createBlockedReason}>{createButton}</Tooltip>
+      )}
+    </>
+  );
+
+  return (
+    <Flexbox flex={1} height={'100%'} style={{ minWidth: 0 }} width={'100%'}>
+      <NavHeader
+        // The search box gives up width first on a narrow window, not the title.
+        styles={{ left: { flex: 'none' }, right: { gap: 8, minWidth: 0 } }}
+        left={
+          <Text style={{ paddingInlineStart: 4 }} weight={500}>
+            {t('agentViewAll.title')}
+          </Text>
+        }
+        right={
+          <>
+            {!mobile && toolbar}
+            <ListConfig
+              options={effectiveViewOptions}
+              setOptions={setViewOptions}
+              setViewMode={handleViewModeChange}
+              showAuthor={showAuthor}
+              viewMode={viewMode}
+            />
+          </>
+        }
+      />
+      <WideScreenContainer
+        fullWidth
+        gap={16}
+        paddingBlock={16}
+        paddingInline={16}
+        wrapperStyle={{ flex: 1, overflowY: 'auto' }}
+      >
+        {isInit &&
+          !keyword.trim() &&
+          (recommendedItems.length > 0 || (!!activeWorkspaceId && canEditRecommended)) && (
+            <RecommendedAgentsSection
+              canEdit={canEditRecommended}
+              isListed={isListed}
+              items={recommendedItems}
+              onToggleSidebar={handleToggleSidebar}
+            />
+          )}
+        {!isInit && !keyword.trim() && <AgentViewAllSidebarSectionSkeleton />}
+        {isInit && !keyword.trim() && sidebarItems.length > 0 && (
+          <SidebarAgentsSection items={sidebarItems} onToggleSidebar={handleToggleSidebar} />
+        )}
+        {mobile && (
+          <Flexbox horizontal align={'center'} gap={8}>
+            {toolbar}
+          </Flexbox>
+        )}
+        {!isInit ? (
+          <AgentViewAllRowsSkeleton />
+        ) : filteredItems.length === 0 ? (
+          <Center flex={1} padding={40}>
+            <Empty
+              description={
+                keyword.trim() ? t('navPanel.searchResultEmpty') : t('agentViewAll.empty')
+              }
+            />
+          </Center>
+        ) : groupedItems ? (
+          <Flexbox gap={8}>{groupedItems.map(renderGroup)}</Flexbox>
+        ) : viewMode === 'card' ? (
+          <AgentCardGrid>{filteredItems.map(renderCard)}</AgentCardGrid>
+        ) : (
+          <Flexbox gap={2}>{filteredItems.map(renderRow)}</Flexbox>
+        )}
+      </WideScreenContainer>
+    </Flexbox>
+  );
+});
+
+AgentViewAllPage.displayName = 'AgentViewAllPage';
+
+// The create menu prefers the wizard modal (`openCreateModal`) over blind
+// blank-agent creation, and that modal lives in AgentModalContext — normally
+// mounted by the Home layout, which this standalone route is NOT inside. Wrap
+// the page so the "+" menu opens the same create wizard as the sidebar.
+const AgentViewAllPageWithModals = () => (
+  <AgentModalProvider>
+    <AgentViewAllPage />
+  </AgentModalProvider>
+);
+
+export default AgentViewAllPageWithModals;
